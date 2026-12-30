@@ -95,17 +95,18 @@ fn resizing_the_window_resizes_the_console() {
     let dir = TestDir::new("resize");
     let app = launch_with_fake_pwsh(&dir);
 
-    app.resize(800, 500);
-    let (lines, columns) = wait_for_console_size(&app, |lines, columns| lines > 5 && columns > 20);
-    app.resize(1200, 800);
-    let (taller, wider) = wait_for_console_size(&app, |l, c| l > lines && c > columns);
+    let initial = app.console_size();
+
+    // Windows doesn't let a window outgrow the screen, which is small in CI.
+    app.resize(600, 400);
+    let small = wait_for_console_size(&app, |size| size.0 < initial.0 && size.1 < initial.1);
+    app.resize(1000, 700);
+    let large = wait_for_console_size(&app, |size| size.0 > small.0 && size.1 > small.1);
 
     // The window grew by 400 x 300 px, and a cell takes about 8 x 18 px.
-    assert!(
-        (40..=60).contains(&(wider - columns)),
-        "{columns} -> {wider}"
-    );
-    assert!((12..=21).contains(&(taller - lines)), "{lines} -> {taller}");
+    let (lines, columns) = (large.0 - small.0, large.1 - small.1);
+    assert!((12..=21).contains(&lines), "{small:?} -> {large:?}");
+    assert!((40..=60).contains(&columns), "{small:?} -> {large:?}");
 }
 
 #[test]
@@ -278,10 +279,10 @@ fn assert_all_exit(tree: &[Process]) {
     }
 }
 
-fn wait_for_console_size(app: &App, accept: impl Fn(u32, u32) -> bool) -> (u32, u32) {
+/// In lines and columns.
+fn wait_for_console_size(app: &App, accept: impl Fn((u32, u32)) -> bool) -> (u32, u32) {
     wait_for("the console to follow the window", || {
-        let (lines, columns) = app.console_size();
-        accept(lines, columns).then_some((lines, columns))
+        Some(app.console_size()).filter(|size| accept(*size))
     })
 }
 
