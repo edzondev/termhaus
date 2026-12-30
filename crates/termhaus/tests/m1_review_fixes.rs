@@ -5,6 +5,7 @@ mod harness;
 use std::{
     env, fs,
     io::{self, Write},
+    path::{Path, PathBuf},
 };
 
 use harness::{
@@ -80,16 +81,18 @@ fn uses_the_console_host_beside_termhaus_if_there_is_one() {
     let app = launch_with_fake_pwsh(&dir);
     app.shell();
 
+    let hosts = app.console_hosts();
+    assert_eq!(hosts.len(), 1);
+    assert_same_file(&hosts[0].image, &expected_console_host());
+}
+
+fn expected_console_host() -> PathBuf {
     let beside = harness::termhaus().with_file_name("OpenConsole.exe");
-    let expected = if beside.exists() {
+    if beside.exists() {
         beside
     } else {
         system32().join("conhost.exe")
-    };
-
-    let hosts = app.console_hosts();
-    assert_eq!(hosts.len(), 1);
-    assert_same_file(&hosts[0].image, &expected);
+    }
 }
 
 #[test]
@@ -113,28 +116,21 @@ fn idle_ram_script_lists_the_shell_and_the_console_host() {
     let (code, output) = measure_idle_ram(&dir, "-LimitMB 4096");
 
     assert_eq!(code, 0, "{output}");
-    let line_of = |label: &str| {
-        let line = output.lines().find(|line| line.starts_with(label));
+    let after = |label: &str| {
+        let line = output.lines().find_map(|line| line.strip_prefix(label));
         line.unwrap_or_else(|| panic!("no {label} in:\n{output}"))
     };
-    let termhaus = line_of("termhaus.exe:");
-    let pid = termhaus.split("PID ").nth(1).unwrap();
-    let pid = pid.split(',').next().unwrap();
-    assert!(pid.parse::<u32>().is_ok(), "{termhaus}");
-    let (shell_line, host_line) = (line_of("Shell:"), line_of("Console host:"));
-    for line in [shell_line, host_line] {
-        assert!(line.contains(&format!("child of {pid},")), "{line}");
+    let pid = after("termhaus.exe: PID ").split(',').next().unwrap();
+    assert!(pid.parse::<u32>().is_ok(), "{output}");
+    // Only how the paths end, because there are several ways to write the rest.
+    let shell = shell.strip_prefix(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let host = expected_console_host();
+    let host = Path::new(host.file_name().unwrap());
+    for (label, path) in [("Shell: PID ", shell), ("Console host: PID ", host)] {
+        let line = after(label);
+        assert!(line.contains(&format!(", child of {pid}, ")), "{line}");
+        assert!(Path::new(line).ends_with(path), "{line}");
     }
-    let path = shell.canonicalize().unwrap();
-    let path = path.to_str().unwrap().trim_start_matches(r"\\?\");
-    assert!(shell_line.ends_with(path), "{shell_line}");
-    let host = host_line.to_lowercase();
-    assert!(
-        [r"\conhost.exe", r"\openconsole.exe"]
-            .iter()
-            .any(|name| host.ends_with(name)),
-        "{host}"
-    );
 }
 
 #[test]
