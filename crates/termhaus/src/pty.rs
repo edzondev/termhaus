@@ -100,9 +100,11 @@ mod tests {
     use polling::Events;
 
     use super::*;
+    use crate::job::enclose_tests;
 
     #[test]
     fn announces_the_output_that_is_left() {
+        enclose_tests();
         let options = tty::Options {
             shell: Some(tty::Shell::new("cmd.exe".to_owned(), vec!["/d".to_owned()])),
             ..Default::default()

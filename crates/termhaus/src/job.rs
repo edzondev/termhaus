@@ -85,3 +85,11 @@ impl Job {
         info.ActiveProcesses
     }
 }
+
+/// Tests that start processes have to call this first. Otherwise some would outlive them, such as
+/// the console host of a shell that doesn't start.
+#[cfg(test)]
+pub fn enclose_tests() {
+    static JOB: std::sync::OnceLock<Job> = std::sync::OnceLock::new();
+    JOB.get_or_init(|| Job::enclose_current_process().unwrap());
+}

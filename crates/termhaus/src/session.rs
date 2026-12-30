@@ -247,13 +247,16 @@ mod tests {
     use gpui::{px, size};
 
     use super::*;
+    use crate::job::enclose_tests;
 
     const SIZE: GridSize = GridSize {
         columns: 80,
         lines: 24,
     };
 
+    /// A shell that starts fast. Every test that starts one gets it here.
     fn cmd() -> PathBuf {
+        enclose_tests();
         PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join(r"System32\cmd.exe")
     }
 
