@@ -1,7 +1,7 @@
 //! A shell in a pseudo console, and the screen that its output draws.
 
 use std::{
-    io, panic,
+    io, mem, panic,
     path::{Path, PathBuf},
     sync::{Arc, mpsc},
 };
@@ -27,20 +27,35 @@ const MAX_QUERIES: usize = 1024;
 pub struct GridSize {
     columns: u16,
     lines: u16,
+    /// In device pixels, like the height.
+    cell_width: u16,
+    cell_height: u16,
 }
 
 impl GridSize {
-    /// The cells that fit in an area.
-    pub fn fit(area: Size<Pixels>, cell: Size<Pixels>) -> Self {
-        const MAX: u16 = i16::MAX as u16;
-        // These conversions discard the fraction and saturate, so any area is fine.
-        let columns = (area.width / cell.width) as u16;
-        let lines = (area.height / cell.height) as u16;
+    /// The cells that fit in an area. Every pixel takes `scale` device pixels.
+    pub fn fit(area: Size<Pixels>, cell: Size<Pixels>, scale: f32) -> Self {
+        let (columns, cell_width) = fit(area.width, cell.width, scale, term::MIN_COLUMNS);
+        let (lines, cell_height) = fit(area.height, cell.height, scale, term::MIN_SCREEN_LINES);
         Self {
-            columns: columns.clamp(term::MIN_COLUMNS as u16, MAX),
-            lines: lines.clamp(term::MIN_SCREEN_LINES as u16, MAX),
+            columns,
+            lines,
+            cell_width,
+            cell_height,
         }
     }
+}
+
+/// How many cells fit in a length, and the device pixels that each one takes.
+fn fit(length: Pixels, cell: Pixels, scale: f32, min: usize) -> (u16, u16) {
+    const MAX: u16 = i16::MAX as u16;
+    // These conversions saturate, so any length is fine.
+    let cells = (length / cell) as u16;
+    let pixels = f32::from(cell * scale).round() as u16;
+    let pixels = pixels.clamp(1, MAX);
+    // The terminal multiplies both with 16 bits, to tell programs the size in pixels.
+    let max = MAX.min(u16::MAX / pixels);
+    (cells.clamp(min as u16, max), pixels)
 }
 
 impl Dimensions for GridSize {
@@ -62,9 +77,8 @@ impl From<GridSize> for WindowSize {
         Self {
             num_lines: size.lines,
             num_cols: size.columns,
-            // Not used on Windows.
-            cell_width: 0,
-            cell_height: 0,
+            cell_width: size.cell_width,
+            cell_height: size.cell_height,
         }
     }
 }
@@ -154,14 +168,15 @@ impl Session {
         let mut queries = self.queries.try_iter().peekable();
         if queries.peek().is_some() {
             // It ends, because no query can arrive while the screen is being read.
-            let answers = self.read_screen(|screen| answers(queries, screen.colors()));
+            let answers = self.read_screen(|screen| answers(queries, screen.colors(), self.size));
             self.input(answers.into_bytes());
         }
     }
 
     pub fn resize(&mut self, size: GridSize) {
-        if self.size != size {
-            self.size = size;
+        let previous = mem::replace(&mut self.size, size);
+        // The pseudo console knows nothing about pixels, and would only draw everything again.
+        if (previous.columns, previous.lines) != (size.columns, size.lines) {
             self.screen.lock().resize(size);
             self.send(Msg::Resize(size.into()));
         }
@@ -198,9 +213,9 @@ fn quote(program: &Path) -> io::Result<String> {
 /// Receives the events of the terminal. The same type serves its two sources.
 pub enum Listener {
     /// Passes on the queries that programs send to the screen. They can't be answered right here,
-    /// because the screen is busy and some answers depend on its colors. The rest wait in line too:
-    /// programs ask for a color and then for something that every terminal answers, to find out if
-    /// the answer about the color is ever going to come.
+    /// because the screen is busy and some answers depend on its colors or on the size of its cells.
+    /// The rest wait in line too: programs ask for a color and then for something that every
+    /// terminal answers, to find out if the answer about the color is ever going to come.
     Screen(mpsc::SyncSender<Event>),
     /// Wakes up the UI. The event loop drops it when it ends, also after an error or a panic, and
     /// that closes `Updates`.
@@ -210,7 +225,12 @@ pub enum Listener {
 impl EventListener for Listener {
     fn send_event(&self, event: Event) {
         match (self, event) {
-            (Self::Screen(asked), query @ (Event::PtyWrite(_) | Event::ColorRequest(..))) => {
+            (
+                Self::Screen(asked),
+                query @ (Event::PtyWrite(_)
+                | Event::ColorRequest(..)
+                | Event::TextAreaSizeRequest(_)),
+            ) => {
                 // Fails if too many are waiting or the session is gone. Both are fine.
                 let _ = asked.try_send(query);
             }
@@ -221,16 +241,18 @@ impl EventListener for Listener {
             (Self::EventLoop(wakeups), Event::ChildExit(_)) => {
                 wakeups.close();
             }
+            // Nothing else needs an answer, because programs can't read the clipboard.
             _ => {}
         }
     }
 }
 
-fn answers(queries: impl Iterator<Item = Event>, colors: &Colors) -> String {
+fn answers(queries: impl Iterator<Item = Event>, colors: &Colors, size: GridSize) -> String {
     queries
         .map(|query| match query {
             Event::PtyWrite(answer) => answer,
             Event::ColorRequest(index, format) => format(theme::current_color(index, colors)),
+            Event::TextAreaSizeRequest(format) => format(size.into()),
             _ => String::new(),
         })
         .collect()
@@ -252,6 +274,8 @@ mod tests {
     const SIZE: GridSize = GridSize {
         columns: 80,
         lines: 24,
+        cell_width: 8,
+        cell_height: 16,
     };
 
     /// A shell that starts fast. Every test that starts one gets it here.
@@ -326,7 +350,7 @@ mod tests {
         let mut parser = Processor::<StdSyncHandler>::new();
         let mut answers_to = |output: &str| {
             parser.advance(&mut screen, output.as_bytes());
-            answers(queries.try_iter(), screen.colors())
+            answers(queries.try_iter(), screen.colors(), SIZE)
         };
 
         assert_eq!(
@@ -343,6 +367,35 @@ mod tests {
     }
 
     #[test]
+    fn answers_with_the_size_in_pixels() {
+        let answer_with = |size| {
+            let (asked, queries) = mpsc::sync_channel(MAX_QUERIES);
+            let mut screen = Term::new(term::Config::default(), &SIZE, Listener::Screen(asked));
+            Processor::<StdSyncHandler>::new().advance(&mut screen, b"\x1b[14t\x1b[18t");
+            answers(queries.try_iter(), screen.colors(), size)
+        };
+
+        assert_eq!(answer_with(SIZE), "\x1b[4;384;640t\x1b[8;24;80t");
+        // The terminal calculates it with 16 bits.
+        let largest = GridSize::fit(size(px(1e9), px(1e9)), size(px(8.), px(16.)), 1.);
+        assert_eq!(answer_with(largest), "\x1b[4;65520;65528t\x1b[8;24;80t");
+    }
+
+    #[test]
+    fn follows_the_scale_even_if_the_grid_stays_the_same() {
+        let (mut session, _updates) = Session::start(&cmd(), &["/d"], SIZE).unwrap();
+        let scaled = GridSize {
+            cell_width: 12,
+            cell_height: 26,
+            ..SIZE
+        };
+
+        session.resize(scaled);
+
+        assert_eq!(session.size, scaled);
+    }
+
+    #[test]
     fn quotes_the_program() {
         let program = Path::new(r"C:\Program Files\PowerShell\7\pwsh.exe");
         assert_eq!(
@@ -355,15 +408,33 @@ mod tests {
     fn keeps_the_size_within_limits() {
         let cell = size(px(8.), px(16.));
         let fit = |width, height| {
-            let GridSize { columns, lines } = GridSize::fit(size(px(width), px(height)), cell);
-            (columns, lines)
+            let size = GridSize::fit(size(px(width), px(height)), cell, 1.);
+            assert_eq!((size.cell_width, size.cell_height), (8, 16));
+            (size.columns, size.lines)
         };
 
         assert_eq!(fit(640., 384.), (80, 24));
         assert_eq!(fit(647.9, 399.9), (80, 24));
         assert_eq!(fit(0., 0.), (2, 1));
         assert_eq!(fit(-20., -20.), (2, 1));
-        assert_eq!(fit(1e9, 1e9), (32767, 32767));
+        assert_eq!(fit(1e9, 1e9), (8191, 4095));
         assert_eq!(fit(f32::NAN, f32::NAN), (2, 1));
+    }
+
+    #[test]
+    fn measures_the_cells_in_device_pixels() {
+        let area = size(px(640.), px(384.));
+        // What takes 12 x 26 px in a monitor scaled to 150 %.
+        let cell = size(px(12. / 1.5), px(26. / 1.5));
+
+        assert_eq!(
+            GridSize::fit(area, cell, 1.5),
+            GridSize {
+                columns: 80,
+                lines: 22,
+                cell_width: 12,
+                cell_height: 26,
+            }
+        );
     }
 }

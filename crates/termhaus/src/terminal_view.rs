@@ -67,7 +67,8 @@ impl TerminalView {
     fn start_shell(window: &mut Window, cx: &mut Context<Self>) {
         let area = window.viewport_size();
         let area = size(area.width - PADDING * 2., area.height - PADDING * 2.);
-        let grid = GridSize::fit(area, Metrics::measure(window).cell);
+        let cell = Metrics::measure(window).cell;
+        let grid = GridSize::fit(area, cell, window.scale_factor());
         // In the background, because looking for the shell and creating its process can take long,
         // for example with a network drive in PATH or an antivirus.
         let start =
@@ -138,7 +139,8 @@ impl TerminalView {
         let Pane::Running(session) = &mut self.pane else {
             return Frame::default();
         };
-        session.resize(GridSize::fit(bounds.size, metrics.cell));
+        let grid = GridSize::fit(bounds.size, metrics.cell, window.scale_factor());
+        session.resize(grid);
         let content =
             session.read_screen(|screen| visible_content(screen, window.is_window_active()));
 

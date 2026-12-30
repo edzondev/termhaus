@@ -6,6 +6,7 @@ use std::{
     env,
     ffi::OsString,
     fs,
+    io::{self, Read, Write},
     path::{Path, PathBuf},
     process, thread,
     time::Duration,
@@ -13,12 +14,19 @@ use std::{
 
 use harness::{App, Process, TestDir, spawn, system32, wait_for, wait_for_file};
 use windows_sys::Win32::{
-    System::{Console::FreeConsole, Threading::CREATE_NO_WINDOW},
+    System::{
+        Console::{
+            ENABLE_PROCESSED_OUTPUT, ENABLE_VIRTUAL_TERMINAL_INPUT,
+            ENABLE_VIRTUAL_TERMINAL_PROCESSING, FreeConsole, GetStdHandle, STD_INPUT_HANDLE,
+            STD_OUTPUT_HANDLE, SetConsoleMode,
+        },
+        Threading::CREATE_NO_WINDOW,
+    },
     UI::Input::KeyboardAndMouse::{VK_BACK, VK_C},
 };
 
-/// Set for the helper process that outlives its console. Holds the file to write its PID to.
-const GRANDCHILD: &str = "TERMHAUS_M1_GRANDCHILD";
+/// Set for the helper processes. Holds the file to write their result to.
+const HELPER_FILE: &str = "TERMHAUS_M1_HELPER_FILE";
 
 #[test]
 fn opens_a_window_running_pwsh_by_default() {
@@ -107,6 +115,28 @@ fn resizing_the_window_resizes_the_console() {
     let (lines, columns) = (large.0 - small.0, large.1 - small.1);
     assert!((12..=21).contains(&lines), "{small:?} -> {large:?}");
     assert!((40..=60).contains(&columns), "{small:?} -> {large:?}");
+}
+
+#[test]
+fn programs_can_ask_for_the_size_in_pixels() {
+    let dir = TestDir::new("size in pixels");
+    let app = launch_with_fake_pwsh(&dir);
+    let cell_size = || {
+        let (lines, columns) = app.console_size();
+        let (height, width) = size_in_pixels(&app, &dir);
+        assert_eq!((height % lines, width % columns), (0, 0));
+        (height / lines, width / columns)
+    };
+
+    let initial = app.console_size();
+    let (height, width) = cell_size();
+    // About 18 x 8 px, and up to five times as much if Windows enlarges the text.
+    assert!((14..=100).contains(&height), "{height} x {width}");
+    assert!((7..=45).contains(&width), "{height} x {width}");
+
+    app.resize(600, 400);
+    wait_for_console_size(&app, |size| size.0 < initial.0 && size.1 < initial.1);
+    assert_eq!(cell_size(), (height, width));
 }
 
 #[test]
@@ -232,13 +262,46 @@ fn repository_follows_the_milestone_rules() {
 #[test]
 #[ignore = "helper process of the teardown tests"]
 fn detached_grandchild() {
-    let Some(pid_file) = env::var_os(GRANDCHILD) else {
+    let Some(pid_file) = env::var_os(HELPER_FILE) else {
         return;
     };
     // SAFETY: plain call without arguments.
     unsafe { FreeConsole() };
     fs::write(pid_file, format!("{}\n", process::id())).unwrap();
     thread::sleep(Duration::from_secs(300));
+}
+
+/// Not a test: a program that waits for the answer of the terminal, however long it takes.
+#[test]
+#[ignore = "helper process of the test about the size in pixels"]
+fn asks_for_the_size_in_pixels() {
+    let Some(file) = env::var_os(HELPER_FILE) else {
+        return;
+    };
+    // Without these modes, the console host doesn't pass on the question or the answer.
+    let modes = [
+        (
+            STD_OUTPUT_HANDLE,
+            ENABLE_PROCESSED_OUTPUT | ENABLE_VIRTUAL_TERMINAL_PROCESSING,
+        ),
+        (STD_INPUT_HANDLE, ENABLE_VIRTUAL_TERMINAL_INPUT),
+    ];
+    for (handle, mode) in modes {
+        // SAFETY: plain calls without pointers.
+        let ok = unsafe { SetConsoleMode(GetStdHandle(handle), mode) };
+        assert_ne!(ok, 0, "{}", io::Error::last_os_error());
+    }
+
+    io::stdout().write_all(b"\x1b[14t").unwrap();
+    io::stdout().flush().unwrap();
+    let mut answer = Vec::new();
+    while !answer.ends_with(b"t") {
+        let mut byte = [0];
+        io::stdin().read_exact(&mut byte).unwrap();
+        answer.extend(byte);
+    }
+    answer.push(b'\n');
+    fs::write(file, answer).unwrap();
 }
 
 fn launch_with_fake_pwsh(dir: &TestDir) -> App {
@@ -249,18 +312,23 @@ fn launch_with_fake_pwsh(dir: &TestDir) -> App {
     )
 }
 
-/// The console host, the shell and a grandchild that detached from the console.
-fn process_tree_with_detached_grandchild(app: &App, dir: &TestDir) -> Vec<Process> {
-    let pid_file = dir.path().join("grandchild.txt");
+/// Runs one of the helper processes above in the shell, and returns what it writes to its file.
+fn run_helper(app: &App, dir: &TestDir, name: &str) -> String {
+    let file = dir.path().join("helper.txt");
+    let _ = fs::remove_file(&file);
     let script = format!(
-        "@set {GRANDCHILD}={}\r\n@start \"\" /b \"{}\" --ignored --exact detached_grandchild\r\n",
-        pid_file.display(),
+        "@set {HELPER_FILE}={}\r\n@\"{}\" --ignored --exact {name}\r\n",
+        file.display(),
         env::current_exe().unwrap().display(),
     );
-    fs::write(dir.path().join("grandchild.cmd"), script).unwrap();
-    app.run(r".\grandchild");
+    fs::write(dir.path().join("helper.cmd"), script).unwrap();
+    app.run(r".\helper");
+    wait_for_file(&file)
+}
 
-    let pid = wait_for_file(&pid_file).parse().unwrap();
+/// The console host, the shell and a grandchild that detached from the console.
+fn process_tree_with_detached_grandchild(app: &App, dir: &TestDir) -> Vec<Process> {
+    let pid = run_helper(app, dir, "detached_grandchild").parse().unwrap();
     let grandchild = Process::open(pid).expect("the grandchild is running");
     assert_same_file(&grandchild.image, &env::current_exe().unwrap());
 
@@ -284,6 +352,16 @@ fn wait_for_console_size(app: &App, accept: impl Fn((u32, u32)) -> bool) -> (u32
     wait_for("the console to follow the window", || {
         Some(app.console_size()).filter(|size| accept(*size))
     })
+}
+
+/// The height and the width of the text, as the terminal tells them to a program in the shell.
+fn size_in_pixels(app: &App, dir: &TestDir) -> (u32, u32) {
+    let answer = run_helper(app, dir, "asks_for_the_size_in_pixels");
+    let size = answer.strip_prefix("\x1b[4;").and_then(|size| {
+        let (height, width) = size.strip_suffix('t')?.split_once(';')?;
+        Some((height.parse().ok()?, width.parse().ok()?))
+    });
+    size.unwrap_or_else(|| panic!("unexpected answer: {answer:?}"))
 }
 
 /// Runs the script against the build under test, with a short wait and the given limit.
