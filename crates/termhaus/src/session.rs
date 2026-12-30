@@ -1,7 +1,7 @@
 //! A shell in a pseudo console, and the screen that its output draws.
 
 use std::{
-    io, mem, panic,
+    io, mem,
     path::{Path, PathBuf},
     sync::{Arc, mpsc},
 };
@@ -12,7 +12,6 @@ use alacritty_terminal::{
     grid::Dimensions,
     sync::FairMutex,
     term::{self, Osc52, Term, color::Colors},
-    tty,
 };
 use gpui::{Pixels, Size};
 
@@ -101,7 +100,6 @@ impl Session {
         for shell in shells {
             match Self::start(shell, &[], size) {
                 Ok(session) => return Ok(session),
-                // The console host of a failed start lives on, but the job ends it with Termhaus.
                 Err(error) => {
                     failure += &format!("\n{}: {}", shell.display(), describe(&error));
                 }
@@ -111,20 +109,7 @@ impl Session {
     }
 
     fn start(program: &Path, args: &[&str], size: GridSize) -> io::Result<(Self, Updates)> {
-        let options = tty::Options {
-            shell: Some(tty::Shell::new(
-                quote(program)?,
-                args.iter().map(|&arg| arg.to_owned()).collect(),
-            )),
-            env: [("TERM", "xterm-256color"), ("COLORTERM", "truecolor")]
-                .map(|(name, value)| (name.to_owned(), value.to_owned()))
-                .into(),
-            ..Default::default()
-        };
-        // It panics if Windows refuses to create the pseudo console.
-        let pty = panic::catch_unwind(|| tty::new(&options, size.into(), 0))
-            .unwrap_or_else(|_| Err(io::Error::other("Windows refused the pseudo console")))?;
-
+        let pty = Pty::start(program, args, size.into())?;
         let config = term::Config {
             // There is no way to scroll yet, so the lines that leave the screen are not kept.
             scrolling_history: 0,
@@ -140,7 +125,7 @@ impl Session {
         let event_loop = EventLoop::new(
             screen.clone(),
             Listener::EventLoop(wakeups),
-            Pty::new(pty),
+            pty,
             false,
             false,
         )?;
@@ -198,15 +183,6 @@ impl Session {
 impl Drop for Session {
     fn drop(&mut self) {
         self.send(Msg::Shutdown);
-    }
-}
-
-/// Quotes a program, because `CreateProcessW` gets it as the start of a command line. Windows
-/// doesn't allow quotes in paths, so there is nothing to escape.
-fn quote(program: &Path) -> io::Result<String> {
-    match program.to_str() {
-        Some(program) => Ok(format!("\"{program}\"")),
-        None => Err(io::Error::other("the path is not valid Unicode")),
     }
 }
 
@@ -327,6 +303,22 @@ mod tests {
     }
 
     #[test]
+    fn goes_on_after_a_size_that_windows_rejects() {
+        let (session, _updates) = Session::start(&cmd(), &["/d"], SIZE).unwrap();
+
+        // `GridSize` never gets this far.
+        session.send(Msg::Resize(WindowSize {
+            num_lines: u16::MAX,
+            num_cols: u16::MAX,
+            cell_width: 1,
+            cell_height: 1,
+        }));
+        session.input(b"set /a 6*7\r".to_vec());
+
+        wait_until("the result", || text(&session).contains("42"));
+    }
+
+    #[test]
     fn falls_back_to_the_next_shell_and_explains_failures() {
         let missing = PathBuf::from(r"C:\termhaus tests\missing.exe");
 
@@ -393,15 +385,6 @@ mod tests {
         session.resize(scaled);
 
         assert_eq!(session.size, scaled);
-    }
-
-    #[test]
-    fn quotes_the_program() {
-        let program = Path::new(r"C:\Program Files\PowerShell\7\pwsh.exe");
-        assert_eq!(
-            quote(program).unwrap(),
-            r#""C:\Program Files\PowerShell\7\pwsh.exe""#
-        );
     }
 
     #[test]

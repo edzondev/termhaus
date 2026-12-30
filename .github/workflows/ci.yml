@@ -25,6 +25,34 @@ jobs:
         shell: pwsh
         run: rustup toolchain install stable-x86_64-pc-windows-msvc --profile minimal --component rustfmt,clippy --no-self-update
       - uses: Swatinem/rust-cache@v2
+      # Before the tests, because they run the debug build with whatever is beside it.
+      - name: Microsoft's ConPTY beside termhaus.exe
+        shell: pwsh
+        run: |
+          ./scripts/fetch-conpty.ps1 -Configuration debug
+          ./scripts/fetch-conpty.ps1 -Configuration release
       - name: Format, lints, tests and release build
         shell: pwsh
         run: ./scripts/check.ps1
+      - name: Memory of the idle release build
+        id: idle-ram
+        shell: pwsh
+        env:
+          # GitHub checks out pull requests already merged into their base, with another SHA.
+          COMMIT: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          $report = 'idle-ram.txt'
+          "Commit $env:COMMIT, built from $(git rev-parse HEAD)" | Tee-Object $report
+          ./scripts/measure-idle-ram.ps1 | Tee-Object $report -Append
+          exit $LASTEXITCODE
+      - name: Report of the idle memory
+        # Above all if it is over the limit.
+        if: ${{ !cancelled() && steps.idle-ram.outcome != 'skipped' }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: idle-ram-${{ github.event.pull_request.head.sha || github.sha }}
+          path: idle-ram.txt
+          if-no-files-found: error
+      - name: Package
+        shell: pwsh
+        run: ./scripts/package.ps1

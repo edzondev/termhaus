@@ -5,13 +5,14 @@
 
 mod job;
 mod keys;
+mod limiter;
 mod pty;
 mod session;
 mod shell;
 mod terminal_view;
 mod theme;
 
-use std::{cell::Cell, io, process::ExitCode, rc::Rc, time::Duration};
+use std::{cell::Cell, env, io, process::ExitCode, rc::Rc, time::Duration};
 
 use gpui::{App, AppContext, Bounds, TitlebarOptions, WindowBounds, WindowOptions, px, size};
 use windows_sys::Win32::System::{
@@ -51,8 +52,8 @@ fn main() -> ExitCode {
 
 /// Must run before anything loads a DLL by name or starts a process. If it fails, no shell starts.
 fn prepare_process() -> io::Result<Job> {
-    // The terminal loads `conpty.dll` by name. Accept the one next to `termhaus.exe`, but not one
-    // that happens to be in the working directory or in PATH.
+    // Libraries come from Windows or from beside `termhaus.exe`, but never from the working directory
+    // or from PATH, where anything can be.
     // SAFETY: plain call without pointers.
     if unsafe { SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_DEFAULT_DIRS) } == 0 {
         return Err(io::Error::last_os_error());
@@ -62,6 +63,11 @@ fn prepare_process() -> io::Result<Job> {
     // SAFETY: plain call; without a handler it only changes that setting.
     if unsafe { SetConsoleCtrlHandler(None, 0) } == 0 {
         return Err(io::Error::last_os_error());
+    }
+    // What the terminal supports. The shell inherits it, and so do its programs.
+    for (name, value) in [("TERM", "xterm-256color"), ("COLORTERM", "truecolor")] {
+        // SAFETY: always safe on Windows.
+        unsafe { env::set_var(name, value) };
     }
     Job::enclose_current_process()
 }
@@ -93,7 +99,22 @@ fn open_window(failure: Option<String>, has_window: Rc<Cell<bool>>, cx: &mut App
 /// Describes an error in English. The messages of Windows come in the language of the system.
 fn describe(error: &io::Error) -> String {
     match error.raw_os_error() {
+        // An HRESULT, which everyone writes like this.
+        Some(code @ ..0) => format!("Windows error {code:#X}"),
         Some(code) => format!("Windows error {code}"),
         None => error.to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn describes_the_errors_of_windows() {
+        let describe = |code| describe(&io::Error::from_raw_os_error(code));
+
+        assert_eq!(describe(2), "Windows error 2");
+        assert_eq!(describe(0x8007_0057_u32 as i32), "Windows error 0x80070057");
     }
 }

@@ -3,10 +3,15 @@
 //! Everything runs on a hidden desktop. The windows never take the focus from whoever is using the
 //! machine, and keys pressed elsewhere can never reach a test shell.
 
+// Every file of tests compiles its own copy, and uses only a part of it.
+#![allow(dead_code)]
+
 use std::{
+    env,
     ffi::{OsStr, OsString},
     fs::{self, File},
-    io, mem,
+    io::{self, Read, Write},
+    mem,
     os::windows::{
         ffi::{OsStrExt, OsStringExt},
         io::{AsRawHandle, FromRawHandle, OwnedHandle},
@@ -24,17 +29,23 @@ use windows_sys::Win32::{
         WAIT_OBJECT_0,
     },
     System::{
+        Console::{
+            ENABLE_PROCESSED_OUTPUT, ENABLE_VIRTUAL_TERMINAL_INPUT,
+            ENABLE_VIRTUAL_TERMINAL_PROCESSING, ENABLE_WRAP_AT_EOL_OUTPUT, GetStdHandle,
+            STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, SetConsoleMode,
+        },
         Diagnostics::ToolHelp::{
             CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
             TH32CS_SNAPPROCESS,
         },
+        ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS},
         StationsAndDesktops::{CreateDesktopW, SetThreadDesktop},
         Threading::{
-            AttachThreadInput, CREATE_NEW_PROCESS_GROUP, CREATE_UNICODE_ENVIRONMENT,
-            CreateProcessW, DETACHED_PROCESS, GetCurrentThreadId, GetExitCodeProcess, OpenProcess,
-            PROCESS_CREATION_FLAGS, PROCESS_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION,
-            PROCESS_SYNCHRONIZE, QueryFullProcessImageNameW, STARTF_USESTDHANDLES, STARTUPINFOW,
-            TerminateProcess, WaitForSingleObject,
+            AttachThreadInput, CREATE_NEW_PROCESS_GROUP, CREATE_NO_WINDOW,
+            CREATE_UNICODE_ENVIRONMENT, CreateProcessW, DETACHED_PROCESS, GetCurrentThreadId,
+            GetExitCodeProcess, OpenProcess, PROCESS_CREATION_FLAGS, PROCESS_INFORMATION,
+            PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, QueryFullProcessImageNameW,
+            STARTF_USESTDHANDLES, STARTUPINFOW, TerminateProcess, WaitForSingleObject,
         },
     },
     UI::{
@@ -49,6 +60,9 @@ use windows_sys::Win32::{
 
 /// Generous, because CI machines render in software and share few cores.
 const TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Set for the helper processes. Holds the file to write their result to.
+pub const HELPER_FILE: &str = "TERMHAUS_M1_HELPER_FILE";
 
 /// Polls until `probe` finds something.
 pub fn wait_for<T>(what: &str, mut probe: impl FnMut() -> Option<T>) -> T {
@@ -110,7 +124,121 @@ impl Drop for TestDir {
 }
 
 pub fn system32() -> PathBuf {
-    PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join("System32")
+    PathBuf::from(env::var_os("SystemRoot").unwrap()).join("System32")
+}
+
+/// The program under test.
+pub fn termhaus() -> &'static Path {
+    Path::new(env!("CARGO_BIN_EXE_termhaus"))
+}
+
+pub fn repository() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
+}
+
+pub fn path_list(dirs: &[PathBuf]) -> OsString {
+    env::join_paths(dirs).unwrap()
+}
+
+pub fn assert_same_file(actual: &Path, expected: &Path) {
+    assert_eq!(
+        actual.canonicalize().unwrap(),
+        expected.canonicalize().unwrap()
+    );
+}
+
+pub fn launch_with_fake_pwsh(dir: &TestDir) -> App {
+    dir.install_shell("bin", "pwsh.exe");
+    App::launch(
+        dir.path(),
+        &path_list(&[dir.path().join("bin"), system32()]),
+    )
+}
+
+/// Runs a test marked as ignored as a program in the shell, and returns what it writes to the file
+/// in `HELPER_FILE`.
+pub fn run_helper(app: &App, dir: &TestDir, name: &str) -> String {
+    let file = dir.path().join("helper.txt");
+    let _ = fs::remove_file(&file);
+    let script = format!(
+        "@set {HELPER_FILE}={}\r\n@\"{}\" --ignored --exact {name}\r\n",
+        file.display(),
+        env::current_exe().unwrap().display(),
+    );
+    fs::write(dir.path().join("helper.cmd"), script).unwrap();
+    app.run(r".\helper");
+    wait_for_file(&file)
+}
+
+/// For helper processes. Without this, the console host doesn't pass on escape sequences to the
+/// terminal, nor its answers.
+pub fn enable_escape_sequences() {
+    let output = ENABLE_PROCESSED_OUTPUT | ENABLE_WRAP_AT_EOL_OUTPUT;
+    for (handle, mode) in [
+        (
+            STD_OUTPUT_HANDLE,
+            output | ENABLE_VIRTUAL_TERMINAL_PROCESSING,
+        ),
+        (STD_INPUT_HANDLE, ENABLE_VIRTUAL_TERMINAL_INPUT),
+    ] {
+        // SAFETY: plain calls without pointers.
+        let ok = unsafe { SetConsoleMode(GetStdHandle(handle), mode) };
+        assert_ne!(ok, 0, "{}", io::Error::last_os_error());
+    }
+}
+
+/// For helper processes. Asks the terminal for the size of the text and waits for the answer, however
+/// long it takes. By then, the terminal has processed everything that was written before.
+pub fn ask_for_the_size_in_pixels() -> String {
+    enable_escape_sequences();
+    io::stdout().write_all(b"\x1b[14t").unwrap();
+    io::stdout().flush().unwrap();
+    let mut answer = Vec::new();
+    while !answer.ends_with(b"t") {
+        let mut byte = [0];
+        io::stdin().read_exact(&mut byte).unwrap();
+        answer.extend(byte);
+    }
+    String::from_utf8(answer).unwrap()
+}
+
+/// Runs the script against the build under test, idle for just a moment.
+pub fn measure_idle_ram(dir: &TestDir, arguments: &str) -> (u32, String) {
+    let arguments = format!(
+        "-File \"{}\" -ExePath \"{}\" -IdleSeconds 1 {arguments}",
+        measure_script().display(),
+        termhaus().display(),
+    );
+    run_powershell(dir, &arguments)
+}
+
+pub fn measure_script() -> PathBuf {
+    repository().join("scripts").join("measure-idle-ram.ps1")
+}
+
+/// Runs Windows PowerShell with some arguments, and returns its exit code and what it prints. It only
+/// finds the shells installed in the `bin` directory of the test.
+pub fn run_powershell(dir: &TestDir, arguments: &str) -> (u32, String) {
+    let log = dir.path().join("powershell.log");
+    let powershell = system32().join("WindowsPowerShell\\v1.0\\powershell.exe");
+    let command_line = format!(
+        "\"{}\" -NoProfile -NonInteractive -ExecutionPolicy Bypass {arguments}",
+        powershell.display(),
+    );
+    let path = path_list(&[dir.path().join("bin"), system32()]);
+    // PowerShell doesn't run scripts without a console.
+    let code = spawn(&command_line, CREATE_NO_WINDOW, dir.path(), &path, &log).wait_for_exit();
+    let output = fs::read(&log).unwrap();
+    (code, String::from_utf8_lossy(&output).into_owned())
+}
+
+/// The value in a `name: 12.34 MB` line.
+pub fn metric(output: &str, name: &str) -> f64 {
+    let value = output.lines().find_map(|line| {
+        let value = line.trim().strip_prefix(name)?.trim_start_matches(':');
+        value.trim().strip_suffix(" MB")?.parse().ok()
+    });
+    value.unwrap_or_else(|| panic!("no {name} in MB:\n{output}"))
 }
 
 /// An open process. The handle keeps its identity even after it exits and its PID is reused.
@@ -152,6 +280,11 @@ impl Process {
         name.to_string_lossy().to_ascii_lowercase()
     }
 
+    /// The one of Windows or the one of Microsoft's package.
+    fn is_console_host(&self) -> bool {
+        ["conhost.exe", "openconsole.exe"].contains(&self.image_name().as_str())
+    }
+
     pub fn exit_code(&self) -> Option<u32> {
         let handle = self.handle.as_raw_handle();
         let mut code = 0;
@@ -166,6 +299,21 @@ impl Process {
     pub fn wait_for_exit(&self) -> u32 {
         let what = format!("process {} ({}) to exit", self.pid, self.image_name());
         wait_for(&what, || self.exit_code())
+    }
+
+    /// The most memory that it has had for itself at any moment, in bytes.
+    pub fn peak_private_memory(&self) -> usize {
+        let size = mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32;
+        // SAFETY: the structure is plain data, for which all zeros is valid. The call fills it, and
+        // `handle` is valid while `self` lives.
+        let (ok, counters) = unsafe {
+            let mut counters: PROCESS_MEMORY_COUNTERS = mem::zeroed();
+            let handle = self.handle.as_raw_handle();
+            let ok = K32GetProcessMemoryInfo(handle, &mut counters, size);
+            (ok, counters)
+        };
+        assert_ne!(ok, 0, "{}", io::Error::last_os_error());
+        counters.PeakPagefileUsage
     }
 
     fn terminate(&self) {
@@ -300,7 +448,7 @@ fn enter_hidden_desktop() -> &'static str {
 
 fn environment_with_path(path: &OsStr) -> Vec<u16> {
     let mut block = Vec::new();
-    let inherited = std::env::vars_os().filter(|(name, _)| !name.eq_ignore_ascii_case("PATH"));
+    let inherited = env::vars_os().filter(|(name, _)| !name.eq_ignore_ascii_case("PATH"));
     for (name, value) in inherited.chain([("PATH".into(), path.to_owned())]) {
         block.extend(name.encode_wide());
         block.push(u16::from(b'='));
@@ -327,7 +475,7 @@ impl App {
     /// Starts the app in `cwd` with the given `PATH` and waits for its window, titled "Termhaus".
     pub fn launch(cwd: &Path, path: &OsStr) -> Self {
         let log = cwd.join("termhaus.log");
-        let command_line = format!("\"{}\"", env!("CARGO_BIN_EXE_termhaus"));
+        let command_line = format!("\"{}\"", termhaus().display());
         // Without a console, like release builds, and with Ctrl+C disabled, which is what programs
         // in a new group get and pass on to the ones that they start.
         let flags = DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP;
@@ -346,6 +494,9 @@ impl App {
             }
             window
         });
+        // Windows start with the keys that someone is holding at that moment, and on this desktop
+        // they never learn that the keys were released.
+        app.hold_only(&[]);
         app
     }
 
@@ -353,10 +504,14 @@ impl App {
     pub fn shell(&self) -> Process {
         wait_for("the shell to start", || {
             let mut children = self.process.descendants().into_iter();
-            children.find(|child| {
-                !["conhost.exe", "openconsole.exe"].contains(&child.image_name().as_str())
-            })
+            children.find(|child| !child.is_console_host())
         })
+    }
+
+    pub fn console_hosts(&self) -> Vec<Process> {
+        let mut children = self.process.descendants();
+        children.retain(Process::is_console_host);
+        children
     }
 
     pub fn type_text(&self, text: &str) {
@@ -370,11 +525,18 @@ impl App {
         self.post(WM_KEYUP, key as usize, 0xC000_0001);
     }
 
-    /// Holds Ctrl for the rest of the test. The app doesn't get the state of the modifiers with each
-    /// key, but asks Windows for it, and threads that are attached share it.
+    /// Holds Ctrl for the rest of the test.
     pub fn hold_ctrl(&self) {
+        self.hold_only(&[VK_CONTROL]);
+    }
+
+    /// The app doesn't get the state of the modifiers with each key, but asks Windows for it, and
+    /// threads that are attached share it.
+    fn hold_only(&self, held: &[VIRTUAL_KEY]) {
         let mut keys = [0; 256];
-        keys[usize::from(VK_CONTROL)] = 0x80;
+        for &key in held {
+            keys[usize::from(key)] = 0x80;
+        }
         // SAFETY: `keys` has the 256 bytes that the API reads. The rest are plain calls.
         unsafe {
             let ui_thread = GetWindowThreadProcessId(self.window, ptr::null_mut());
