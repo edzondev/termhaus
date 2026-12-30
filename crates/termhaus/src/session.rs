@@ -3,7 +3,7 @@
 use std::{
     io, panic,
     path::{Path, PathBuf},
-    sync::{Arc, OnceLock},
+    sync::{Arc, mpsc},
 };
 
 use alacritty_terminal::{
@@ -11,12 +11,16 @@ use alacritty_terminal::{
     event_loop::{EventLoop, EventLoopSender, Msg},
     grid::Dimensions,
     sync::FairMutex,
-    term::{self, Osc52, Term},
+    term::{self, Osc52, Term, color::Colors},
     tty,
 };
 use gpui::{Pixels, Size};
 
 use crate::{describe, pty::Pty, theme};
+
+/// How many queries can wait for an answer. A program can ask for the 256 colors of the palette at
+/// once, but whoever sends many more is not going to read the answers.
+const MAX_QUERIES: usize = 1024;
 
 /// The size of the screen in cells, always within what the terminal and Windows accept.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -65,13 +69,14 @@ impl From<GridSize> for WindowSize {
     }
 }
 
-/// Gets a message when the screen changes, and closes when the session ends for any reason.
+/// Gets a message when there is output, and closes when the session ends for any reason.
 pub type Updates = async_channel::Receiver<()>;
 
 /// Dropping it closes the pseudo console, which tells its programs to exit.
 pub struct Session {
     screen: Arc<FairMutex<Term<Listener>>>,
     pty: EventLoopSender,
+    queries: mpsc::Receiver<Event>,
     size: GridSize,
 }
 
@@ -113,8 +118,8 @@ impl Session {
             osc52: Osc52::Disabled,
             ..Default::default()
         };
-        let replies = Arc::new(OnceLock::new());
-        let screen = Term::new(config, &size, Listener::Screen(replies.clone()));
+        let (asked, queries) = mpsc::sync_channel(MAX_QUERIES);
+        let screen = Term::new(config, &size, Listener::Screen(asked));
         let screen = Arc::new(FairMutex::new(screen));
         // One pending message is enough: the UI always reads the latest screen.
         let (wakeups, updates) = async_channel::bounded(1);
@@ -126,16 +131,32 @@ impl Session {
             false,
         )?;
         let pty = event_loop.channel();
-        let _ = replies.set(pty.clone());
         // The thread owns the pseudo console and closes it when it ends. Nobody waits for it,
         // because closing can block for as long as the programs take to exit.
         drop(event_loop.spawn());
-        Ok((Self { screen, pty, size }, updates))
+        let session = Self {
+            screen,
+            pty,
+            queries,
+            size,
+        };
+        Ok((session, updates))
     }
 
     /// Reads the screen. Its output waits meanwhile, so `read` has to be quick.
     pub fn read_screen<R>(&self, read: impl FnOnce(&Term<Listener>) -> R) -> R {
         read(&self.screen.lock())
+    }
+
+    /// Answers what programs have asked, such as the position of the cursor. It has to be called
+    /// after every update, because they wait.
+    pub fn answer_queries(&self) {
+        let mut queries = self.queries.try_iter().peekable();
+        if queries.peek().is_some() {
+            // It ends, because no query can arrive while the screen is being read.
+            let answers = self.read_screen(|screen| answers(queries, screen.colors()));
+            self.input(answers.into_bytes());
+        }
     }
 
     pub fn resize(&mut self, size: GridSize) {
@@ -176,9 +197,11 @@ fn quote(program: &Path) -> io::Result<String> {
 
 /// Receives the events of the terminal. The same type serves its two sources.
 pub enum Listener {
-    /// Answers the queries that programs send to the screen, such as the position of the cursor.
-    /// The channel is set right after the event loop is created.
-    Screen(Arc<OnceLock<EventLoopSender>>),
+    /// Passes on the queries that programs send to the screen. They can't be answered right here,
+    /// because the screen is busy and some answers depend on its colors. The rest wait in line too:
+    /// programs ask for a color and then for something that every terminal answers, to find out if
+    /// the answer about the color is ever going to come.
+    Screen(mpsc::SyncSender<Event>),
     /// Wakes up the UI. The event loop drops it when it ends, also after an error or a panic, and
     /// that closes `Updates`.
     EventLoop(async_channel::Sender<()>),
@@ -187,9 +210,9 @@ pub enum Listener {
 impl EventListener for Listener {
     fn send_event(&self, event: Event) {
         match (self, event) {
-            (Self::Screen(pty), Event::PtyWrite(reply)) => send_reply(pty, reply),
-            (Self::Screen(pty), Event::ColorRequest(index, format)) => {
-                send_reply(pty, format(theme::default_color(index)));
+            (Self::Screen(asked), query @ (Event::PtyWrite(_) | Event::ColorRequest(..))) => {
+                // Fails if too many are waiting or the session is gone. Both are fine.
+                let _ = asked.try_send(query);
             }
             (Self::EventLoop(wakeups), Event::Wakeup) => {
                 // Fails if there is a pending message or the UI is gone. Both are fine.
@@ -203,12 +226,14 @@ impl EventListener for Listener {
     }
 }
 
-fn send_reply(pty: &OnceLock<EventLoopSender>, reply: String) {
-    if let Some(pty) = pty.get()
-        && !reply.is_empty()
-    {
-        let _ = pty.send(Msg::Input(reply.into_bytes().into()));
-    }
+fn answers(queries: impl Iterator<Item = Event>, colors: &Colors) -> String {
+    queries
+        .map(|query| match query {
+            Event::PtyWrite(answer) => answer,
+            Event::ColorRequest(index, format) => format(theme::current_color(index, colors)),
+            _ => String::new(),
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -218,6 +243,7 @@ mod tests {
         time::{Duration, Instant},
     };
 
+    use alacritty_terminal::vte::ansi::{Processor, StdSyncHandler};
     use gpui::{px, size};
 
     use super::*;
@@ -288,6 +314,29 @@ mod tests {
             "Termhaus could not start PowerShell.\n\
              C:\\termhaus tests\\missing.exe: Windows error 2"
         );
+    }
+
+    #[test]
+    fn answers_queries_in_order_and_with_the_current_colors() {
+        let (asked, queries) = mpsc::sync_channel(MAX_QUERIES);
+        let mut screen = Term::new(term::Config::default(), &SIZE, Listener::Screen(asked));
+        let mut parser = Processor::<StdSyncHandler>::new();
+        let mut answers_to = |output: &str| {
+            parser.advance(&mut screen, output.as_bytes());
+            answers(queries.try_iter(), screen.colors())
+        };
+
+        assert_eq!(
+            answers_to("ab\x1b]11;?\x07\x1b[6n"),
+            "\x1b]11;rgb:0c0c/0c0c/0c0c\x07\x1b[1;3R"
+        );
+        assert_eq!(
+            answers_to("\x1b]11;#ffeedd\x07\x1b]11;?\x07"),
+            "\x1b]11;rgb:ffff/eeee/dddd\x07"
+        );
+        // A flood of queries doesn't pile up.
+        let answers = answers_to(&"\x1b[6n".repeat(MAX_QUERIES * 2));
+        assert_eq!(answers, "\x1b[1;3R".repeat(MAX_QUERIES));
     }
 
     #[test]

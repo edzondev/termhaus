@@ -82,7 +82,7 @@ impl TerminalView {
                 return;
             };
             while updates.recv().await.is_ok() {
-                if view.update(cx, |_, cx| cx.notify()).is_err() {
+                if view.update(cx, |view, cx| view.refresh(cx)).is_err() {
                     return;
                 }
             }
@@ -97,6 +97,13 @@ impl TerminalView {
             session.input(std::mem::take(typed));
         }
         self.pane = pane;
+        cx.notify();
+    }
+
+    fn refresh(&mut self, cx: &mut Context<Self>) {
+        if let Pane::Running(session) = &self.pane {
+            session.answer_queries();
+        }
         cx.notify();
     }
 
@@ -132,20 +139,23 @@ impl TerminalView {
             return Frame::default();
         };
         session.resize(GridSize::fit(bounds.size, metrics.cell));
-        let (runs, cursor) =
+        let content =
             session.read_screen(|screen| visible_content(screen, window.is_window_active()));
 
         let bounds_of = |position: Position, width: usize| Bounds {
             origin: metrics.origin_of(position, bounds.origin),
             size: size(metrics.cell.width * width as f32, metrics.cell.height),
         };
+        // Up to the edges of the window, beyond the cells.
+        let background = fill(bounds.dilate(PADDING), to_gpui(content.background));
         let mut frame = Frame {
+            backgrounds: vec![background],
             line_height: metrics.cell.height,
             ..Default::default()
         };
-        for run in runs {
+        for run in content.runs {
             let bounds = bounds_of(run.start, run.width);
-            if run.style.background != theme::BACKGROUND {
+            if run.style.background != content.background {
                 let background = fill(bounds, to_gpui(run.style.background));
                 frame.backgrounds.push(background);
             }
@@ -154,7 +164,7 @@ impl TerminalView {
                 frame.text.push((bounds.origin, line));
             }
         }
-        frame.cursor = cursor.map(|cursor| {
+        frame.cursor = content.cursor.map(|cursor| {
             let bounds = bounds_of(cursor.position, cursor.width);
             let thickness = px(2.);
             match cursor.shape {
@@ -347,6 +357,16 @@ impl Frame {
     }
 }
 
+/// What the screen shows.
+struct Content {
+    /// Programs can redefine it.
+    background: Rgb,
+    /// Only the ones that stand out from the background.
+    runs: Vec<Run>,
+    /// A solid block is part of the runs instead.
+    cursor: Option<Cursor>,
+}
+
 /// Neighboring cells of a line that look the same.
 #[derive(Debug, PartialEq)]
 struct Run {
@@ -374,11 +394,10 @@ struct Cursor {
     color: Rgb,
 }
 
-/// Collects the runs of the screen that have something to paint. The cursor is part of them when it
-/// is a solid block, and comes apart otherwise.
-fn visible_content<T: EventListener>(screen: &Term<T>, active: bool) -> (Vec<Run>, Option<Cursor>) {
+fn visible_content<T: EventListener>(screen: &Term<T>, active: bool) -> Content {
     let content = screen.renderable_content();
     let cursor = content.cursor;
+    let background = theme::resolve(Color::Named(NamedColor::Background), content.colors);
     let cursor_color = theme::resolve(Color::Named(NamedColor::Cursor), content.colors);
     let solid_cursor = active && cursor.shape == CursorShape::Block;
 
@@ -423,7 +442,7 @@ fn visible_content<T: EventListener>(screen: &Term<T>, active: bool) -> (Vec<Run
         }
         one_per_cell = width == 1 && marks.is_empty();
     }
-    runs.retain(|run| run.has_ink() || run.style.background != theme::BACKGROUND);
+    runs.retain(|run| run.has_ink() || run.style.background != background);
 
     let shape = match cursor.shape {
         CursorShape::Hidden => None,
@@ -437,7 +456,11 @@ fn visible_content<T: EventListener>(screen: &Term<T>, active: bool) -> (Vec<Run
         shape,
         color: cursor_color,
     });
-    (runs, cursor)
+    Content {
+        background,
+        runs,
+        cursor,
+    }
 }
 
 fn width_of(cell: &Cell) -> usize {
@@ -536,13 +559,13 @@ mod tests {
 
     /// The line, column, width and text of every run, without the cursor.
     fn runs(output: &str) -> Vec<(i32, usize, usize, String)> {
-        let (runs, _) = visible_content(&screen(&format!("\x1b[?25l{output}")), true);
-        runs.into_iter()
-            .map(|run| {
-                let Position { line, column } = run.start;
-                (line.0, column.0, run.width, run.text.trim_end().to_owned())
-            })
-            .collect()
+        let content = visible_content(&screen(&format!("\x1b[?25l{output}")), true);
+        let runs = content.runs.into_iter();
+        runs.map(|run| {
+            let Position { line, column } = run.start;
+            (line.0, column.0, run.width, run.text.trim_end().to_owned())
+        })
+        .collect()
     }
 
     fn run(line: i32, column: usize, width: usize, text: &str) -> (i32, usize, usize, String) {
@@ -591,14 +614,29 @@ mod tests {
 
     #[test]
     fn hides_the_text_of_hidden_cells() {
-        let (runs, _) = visible_content(&screen("\x1b[8msecret"), false);
+        let runs = visible_content(&screen("\x1b[8msecret"), false).runs;
         assert_eq!(runs[0].style.foreground, runs[0].style.background);
+    }
+
+    #[test]
+    fn follows_the_background_that_programs_redefine() {
+        let content = visible_content(&screen("\x1b[?25l\x1b]11;#ffeedd\x07text"), true);
+
+        let redefined = Rgb {
+            r: 0xff,
+            g: 0xee,
+            b: 0xdd,
+        };
+        assert_eq!(content.background, redefined);
+        // The empty lines are just background.
+        assert_eq!(content.runs.len(), 1);
+        assert_eq!(content.runs[0].style.background, redefined);
     }
 
     #[test]
     fn draws_the_block_cursor_as_part_of_the_text() {
         let screen = screen("ab\x1b[D");
-        let (runs, cursor) = visible_content(&screen, true);
+        let Content { runs, cursor, .. } = visible_content(&screen, true);
 
         assert_eq!(cursor, None);
         assert_eq!(runs[1].text, "b");
@@ -610,8 +648,8 @@ mod tests {
     fn draws_other_cursors_apart() {
         let position = Position::new(Line(0), Column(2));
         let shape_of = |output: &str, active| {
-            let (_, cursor) = visible_content(&screen(output), active);
-            cursor.map(|cursor| {
+            let content = visible_content(&screen(output), active);
+            content.cursor.map(|cursor| {
                 assert_eq!(cursor.position, position);
                 (cursor.shape, cursor.width)
             })

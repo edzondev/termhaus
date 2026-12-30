@@ -35,19 +35,22 @@ const fn rgb(hex: u32) -> Rgb {
     }
 }
 
-/// The color of a cell, taking into account the ones that programs redefine.
+/// The color of a cell.
 pub fn resolve(color: Color, redefined: &Colors) -> Rgb {
-    let index = match color {
-        Color::Spec(rgb) => return rgb,
-        Color::Indexed(index) => usize::from(index),
-        Color::Named(name) => name as usize,
-    };
+    match color {
+        Color::Spec(rgb) => rgb,
+        Color::Indexed(index) => current_color(index.into(), redefined),
+        Color::Named(name) => current_color(name as usize, redefined),
+    }
+}
+
+/// The color at an index of the terminal palette, taking into account the ones that programs
+/// redefine. The palette holds the 256 colors of xterm followed by the ones that only have a name.
+pub fn current_color(index: usize, redefined: &Colors) -> Rgb {
     redefined[index].unwrap_or_else(|| default_color(index))
 }
 
-/// The color at an index of the terminal palette, which holds the 256 colors of xterm followed by
-/// the ones that only have a name.
-pub fn default_color(index: usize) -> Rgb {
+fn default_color(index: usize) -> Rgb {
     const DIM_BLACK: usize = NamedColor::DimBlack as usize;
     const DIM_WHITE: usize = NamedColor::DimWhite as usize;
     const BACKGROUND_INDEX: usize = NamedColor::Background as usize;
