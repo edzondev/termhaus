@@ -29,6 +29,10 @@ Still to do: a conversation with `agent`, which needs a Cursor account.
   Windows has a policy for new processes that keeps them all in a job
   (`PROC_THREAD_ATTRIBUTE_DESKTOP_APP_POLICY`), but every program started from the shell would then run
   with the identity of the PowerShell package. This needs a decision.
+- **More memory than the target of around 50 MB.** Idle, with an NVIDIA RTX 4060, it takes 57 to 66 MB
+  (WorkingSet64) and 70 to 74 MB (PrivateMemorySize64). Most of the second comes with the driver of the
+  card: with the software renderer of Windows it takes 54 MB and 26 MB. The machines of CI have no graphics
+  card, so CI doesn't tell how much it takes with one. That has to be measured on a real computer.
 - **Joined emoji.** `alacritty_terminal` gives each part its own cells: 👩‍🚀 looks like a woman and a rocket
   in `codex`, and like only a woman in `claude`.
 - **Lines with characters from another font**, such as Japanese, Thai or emoji, are drawn one pixel lower.
