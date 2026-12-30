@@ -1,0 +1,30 @@
+name: CI
+
+on:
+  pull_request:
+  # Pull requests can only reuse the build cache that is saved here.
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Install Rust stable
+        shell: pwsh
+        run: rustup toolchain install stable-x86_64-pc-windows-msvc --profile minimal --component rustfmt,clippy --no-self-update
+      - uses: Swatinem/rust-cache@v2
+      - name: Format, lints, tests and release build
+        shell: pwsh
+        run: ./scripts/check.ps1
