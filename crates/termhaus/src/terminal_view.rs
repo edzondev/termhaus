@@ -30,8 +30,6 @@ use crate::{
 const FONT: &str = "Consolas";
 const FONT_SIZE: Pixels = px(14.);
 const PADDING: Pixels = px(6.);
-/// Combining marks per cell. No language comes close, but a program can pile up millions.
-const MAX_MARKS: usize = 9;
 
 pub struct TerminalView {
     focus: FocusHandle,
@@ -421,7 +419,6 @@ fn visible_content<T: EventListener>(screen: &Term<T>, active: bool) -> Content 
         }
         let width = width_of(&cell);
         let marks = cell.zerowidth().unwrap_or_default();
-        let marks = &marks[..marks.len().min(MAX_MARKS)];
         let character = if cell.c.is_control() { ' ' } else { cell.c };
 
         let last = runs.last_mut().filter(|run| {
@@ -593,15 +590,6 @@ mod tests {
         assert_eq!(
             runs("e\u{301}x"),
             [run(0, 0, 1, "e\u{301}"), run(0, 1, 19, "x")]
-        );
-    }
-
-    #[test]
-    fn limits_the_combining_marks_of_a_cell() {
-        let marks = |count| "\u{301}".repeat(count);
-        assert_eq!(
-            runs(&format!("e{}", marks(1000)))[0],
-            run(0, 0, 1, &format!("e{}", marks(MAX_MARKS)))
         );
     }
 

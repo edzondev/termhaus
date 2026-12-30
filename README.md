@@ -24,12 +24,22 @@ downloads `conpty.dll` and `OpenConsole.exe`, checks them and places them beside
 pwsh scripts/fetch-conpty.ps1
 ```
 
+To share Termhaus, pack it. This makes a ZIP file in `target\dist` with the release build, those two files
+and the licenses. The three files have to stay in the same folder:
+
+```powershell
+pwsh scripts/package.ps1
+```
+
 ## Develop
 
 ```powershell
 pwsh scripts/check.ps1             # Format, lints, tests and release build
-pwsh scripts/measure-idle-ram.ps1  # Memory of the idle release build: 100 MB at most
+pwsh scripts/measure-idle-ram.ps1  # Memory of the idle release build: it has to be under 100 MB
 ```
 
+[REVIEW.md](REVIEW.md) has what was tried by hand, what is still wrong and what was decided.
+
 Closing Termhaus ends everything that was started from its shell, including programs with their own
-window.
+window. The exception is PowerShell from the Microsoft Store: Windows keeps Store apps apart, and the
+programs that they start hidden or with their own window go on.

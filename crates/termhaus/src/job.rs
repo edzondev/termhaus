@@ -23,6 +23,9 @@ use windows_sys::Win32::System::{
 /// one of its children could escape. The handle closes when Termhaus ends for any reason, including
 /// a crash or the Task Manager.
 ///
+/// The exception is the apps of the Microsoft Store, such as its PowerShell. Windows starts them
+/// outside of the job, and their children too.
+///
 /// It must not close earlier, because that would kill Termhaus too. Hence `ManuallyDrop`.
 pub struct Job(mem::ManuallyDrop<OwnedHandle>);
 
@@ -86,8 +89,8 @@ impl Job {
     }
 }
 
-/// Tests that start processes have to call this first. Otherwise some would outlive them, such as
-/// the console host of a shell that doesn't start.
+/// Tests that start processes have to call this first. Otherwise a test that fails could leave some
+/// running.
 #[cfg(test)]
 pub fn enclose_tests() {
     static JOB: std::sync::OnceLock<Job> = std::sync::OnceLock::new();

@@ -2,31 +2,17 @@
 
 mod harness;
 
-use std::{
-    env,
-    ffi::OsString,
-    fs,
-    io::{self, Read, Write},
-    path::{Path, PathBuf},
-    process, thread,
-    time::Duration,
-};
+use std::{env, fs, process, thread, time::Duration};
 
-use harness::{App, Process, TestDir, spawn, system32, wait_for, wait_for_file};
+use harness::{
+    App, HELPER_FILE, Process, TestDir, ask_for_the_size_in_pixels, assert_same_file,
+    launch_with_fake_pwsh, measure_idle_ram, metric, path_list, repository, run_helper, system32,
+    wait_for, wait_for_file,
+};
 use windows_sys::Win32::{
-    System::{
-        Console::{
-            ENABLE_PROCESSED_OUTPUT, ENABLE_VIRTUAL_TERMINAL_INPUT,
-            ENABLE_VIRTUAL_TERMINAL_PROCESSING, FreeConsole, GetStdHandle, STD_INPUT_HANDLE,
-            STD_OUTPUT_HANDLE, SetConsoleMode,
-        },
-        Threading::CREATE_NO_WINDOW,
-    },
+    System::Console::FreeConsole,
     UI::Input::KeyboardAndMouse::{VK_BACK, VK_C},
 };
-
-/// Set for the helper processes. Holds the file to write their result to.
-const HELPER_FILE: &str = "TERMHAUS_M1_HELPER_FILE";
 
 #[test]
 fn opens_a_window_running_pwsh_by_default() {
@@ -226,12 +212,12 @@ fn idle_ram_script_prints_both_metrics_and_enforces_the_limit() {
     let dir = TestDir::new("idle ram");
     dir.install_shell("bin", "pwsh.exe");
 
-    let (code, output) = measure_idle_ram(&dir, 1);
+    let (code, output) = measure_idle_ram(&dir, "-LimitMB 1");
     assert_ne!(code, 0, "1 MB must be over the limit:\n{output}");
     assert!(metric(&output, "WorkingSet64") > 1.0, "{output}");
     assert!(metric(&output, "PrivateMemorySize64") > 1.0, "{output}");
 
-    let (code, output) = measure_idle_ram(&dir, 4096);
+    let (code, output) = measure_idle_ram(&dir, "-LimitMB 4096");
     assert_eq!(code, 0, "4096 MB must be under the limit:\n{output}");
 }
 
@@ -278,52 +264,7 @@ fn asks_for_the_size_in_pixels() {
     let Some(file) = env::var_os(HELPER_FILE) else {
         return;
     };
-    // Without these modes, the console host doesn't pass on the question or the answer.
-    let modes = [
-        (
-            STD_OUTPUT_HANDLE,
-            ENABLE_PROCESSED_OUTPUT | ENABLE_VIRTUAL_TERMINAL_PROCESSING,
-        ),
-        (STD_INPUT_HANDLE, ENABLE_VIRTUAL_TERMINAL_INPUT),
-    ];
-    for (handle, mode) in modes {
-        // SAFETY: plain calls without pointers.
-        let ok = unsafe { SetConsoleMode(GetStdHandle(handle), mode) };
-        assert_ne!(ok, 0, "{}", io::Error::last_os_error());
-    }
-
-    io::stdout().write_all(b"\x1b[14t").unwrap();
-    io::stdout().flush().unwrap();
-    let mut answer = Vec::new();
-    while !answer.ends_with(b"t") {
-        let mut byte = [0];
-        io::stdin().read_exact(&mut byte).unwrap();
-        answer.extend(byte);
-    }
-    answer.push(b'\n');
-    fs::write(file, answer).unwrap();
-}
-
-fn launch_with_fake_pwsh(dir: &TestDir) -> App {
-    dir.install_shell("bin", "pwsh.exe");
-    App::launch(
-        dir.path(),
-        &path_list(&[dir.path().join("bin"), system32()]),
-    )
-}
-
-/// Runs one of the helper processes above in the shell, and returns what it writes to its file.
-fn run_helper(app: &App, dir: &TestDir, name: &str) -> String {
-    let file = dir.path().join("helper.txt");
-    let _ = fs::remove_file(&file);
-    let script = format!(
-        "@set {HELPER_FILE}={}\r\n@\"{}\" --ignored --exact {name}\r\n",
-        file.display(),
-        env::current_exe().unwrap().display(),
-    );
-    fs::write(dir.path().join("helper.cmd"), script).unwrap();
-    app.run(r".\helper");
-    wait_for_file(&file)
+    fs::write(file, ask_for_the_size_in_pixels() + "\n").unwrap();
 }
 
 /// The console host, the shell and a grandchild that detached from the console.
@@ -362,47 +303,4 @@ fn size_in_pixels(app: &App, dir: &TestDir) -> (u32, u32) {
         Some((height.parse().ok()?, width.parse().ok()?))
     });
     size.unwrap_or_else(|| panic!("unexpected answer: {answer:?}"))
-}
-
-/// Runs the script against the build under test, with a short wait and the given limit.
-fn measure_idle_ram(dir: &TestDir, limit_mb: u32) -> (u32, String) {
-    let log = dir.path().join("measure.log");
-    let script = repository().join("scripts").join("measure-idle-ram.ps1");
-    let powershell = system32().join("WindowsPowerShell\\v1.0\\powershell.exe");
-    let command_line = format!(
-        "\"{}\" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File \"{}\" \
-         -ExePath \"{}\" -IdleSeconds 1 -LimitMB {limit_mb}",
-        powershell.display(),
-        script.display(),
-        env!("CARGO_BIN_EXE_termhaus"),
-    );
-    let path = path_list(&[dir.path().join("bin"), system32()]);
-    // PowerShell doesn't run scripts without a console.
-    let code = spawn(&command_line, CREATE_NO_WINDOW, dir.path(), &path, &log).wait_for_exit();
-    let output = fs::read(&log).unwrap();
-    (code, String::from_utf8_lossy(&output).into_owned())
-}
-
-/// The value in a `name: 12.34 MB` line.
-fn metric(output: &str, name: &str) -> f64 {
-    let value = output.lines().find_map(|line| {
-        let value = line.trim().strip_prefix(name)?.trim_start_matches(':');
-        value.trim().strip_suffix(" MB")?.parse().ok()
-    });
-    value.unwrap_or_else(|| panic!("no {name} in MB:\n{output}"))
-}
-
-fn assert_same_file(actual: &Path, expected: &Path) {
-    assert_eq!(
-        actual.canonicalize().unwrap(),
-        expected.canonicalize().unwrap()
-    );
-}
-
-fn path_list(dirs: &[PathBuf]) -> OsString {
-    env::join_paths(dirs).unwrap()
-}
-
-fn repository() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
 }
