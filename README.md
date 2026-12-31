@@ -1,45 +1,69 @@
-# Termhaus
+<p align="center">
+  <img src="icon.svg" width="104" alt="Termhaus" />
+</p>
 
-A native terminal for Windows, written in Rust with [GPUI](https://www.gpui.rs) and
-[`alacritty_terminal`](https://crates.io/crates/alacritty_terminal). No telemetry.
+<h1 align="center">Termhaus</h1>
 
-It is at its first milestone: a window with one pane that runs PowerShell 7 (`pwsh.exe`) or, if it is
-not installed, Windows PowerShell. Scrolling back, selecting, copying and pasting with the mouse, tabs
-and settings are still to come.
+<p align="center">
+  <strong>A native Windows terminal that opens straight into PowerShell.</strong><br>
+  One pane, no telemetry. Built with Rust, GPUI and ConPTY.
+</p>
 
-## Build
+<p align="center">
+  <a href="REVIEW.md">Milestone review</a> ·
+  <a href="#build-from-source">Build from source</a> ·
+  <a href="README.es.md">Leer en español</a>
+</p>
 
-It needs 64-bit Windows 10 or 11, [Rust](https://rustup.rs) and the C++ build tools of Visual Studio
-with a Windows SDK.
+<p align="center">
+  <img src="demo.svg" width="1000" alt="Illustrated PowerShell session. Try the same loop in a fresh window." /><br>
+  <sub>Illustrated PowerShell session. Try the same loop in a fresh window.</sub>
+</p>
+
+Termhaus starts PowerShell 7 when it finds `pwsh.exe` and falls back to Windows PowerShell. The first milestone covers a single resizable window and keyboard input. Tabs, settings, scrollback, mouse selection and clipboard support are still ahead.
+
+## Try it
+
+After building, type this line into the shell. Resize the window while a longer command is printing to see how the text wraps.
 
 ```powershell
-cargo build --release
+1..3 | ForEach-Object { "Hello, $_" }
+```
+
+The [first milestone review](REVIEW.md) covers interactive sessions with Codex and Claude Code on Windows 11. It also records two rendering issues you may notice in terminal apps. Some joined emoji split into separate characters, and fallback fonts can leave gaps in table borders.
+
+## Build from source
+
+Use Windows 10 or 11 x64, [stable Rust](https://rustup.rs) with the MSVC target and Visual Studio C++ Build Tools with a Windows SDK. The helper scripts use PowerShell 7.
+
+```powershell
+git clone https://github.com/edzondev/termhaus.git
+cd termhaus
+cargo build --release --locked
 .\target\release\termhaus.exe
 ```
 
-Optionally, use the latest console host from Microsoft instead of the one included in Windows. This
-downloads `conpty.dll` and `OpenConsole.exe`, checks them and places them beside `termhaus.exe`:
+Windows supplies the default console host. For a newer Microsoft ConPTY build, run `pwsh scripts/fetch-conpty.ps1`. It downloads and verifies `conpty.dll` and `OpenConsole.exe` and puts them next to the executable.
+
+To share a build, run `pwsh scripts/package.ps1`. The ZIP in `target\dist` includes the licenses. Keep the executable, DLL and console host together.
+
+## What runs where
+
+[GPUI](https://www.gpui.rs) draws the window. [alacritty_terminal](https://crates.io/crates/alacritty_terminal) keeps the terminal grid, and ConPTY connects it to PowerShell.
+
+Closing the window normally ends the shell and its child processes. Windows can put Microsoft Store apps outside the terminal’s job object. With PowerShell from the Store, a hidden server or an app with its own window may keep running. Stop those processes explicitly when you are done.
+
+## Checks and memory
 
 ```powershell
-pwsh scripts/fetch-conpty.ps1
+pwsh scripts/check.ps1
+pwsh scripts/measure-idle-ram.ps1
 ```
 
-To share Termhaus, pack it. This makes a ZIP file in `target\dist` with the release build, those two files
-and the licenses. The three files have to stay in the same folder:
+The first script checks formatting, lints, tests and the release build. The second measures `termhaus.exe` alone after the shell starts. Both the working set and private memory must stay below 100 MiB. The shell and console host are excluded.
 
-```powershell
-pwsh scripts/package.ps1
-```
+On the [Windows 11 test machine](REVIEW.md) with an RTX 4060, the idle working set was **57–66 MiB** and private memory was **70–74 MiB**. Graphics drivers affect both figures.
 
-## Develop
+## License
 
-```powershell
-pwsh scripts/check.ps1             # Format, lints, tests and release build
-pwsh scripts/measure-idle-ram.ps1  # Memory of the idle release build: it has to be under 100 MB
-```
-
-[REVIEW.md](REVIEW.md) has what was tried by hand, what is still wrong and what was decided.
-
-Closing Termhaus ends everything that was started from its shell, including programs with their own
-window. The exception is PowerShell from the Microsoft Store: Windows keeps Store apps apart, and the
-programs that they start hidden or with their own window go on.
+[MIT](LICENSE). See [third-party notices](THIRD-PARTY-NOTICES.txt) for bundled components.
